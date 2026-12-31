@@ -159,6 +159,30 @@ public class SrumTests
     }
 
     [Test]
+    public void ARepairThatHangsIsStopped()
+    {
+        //a process that waits, as a hung esentutl does (Issues #270)
+        using var p = System.Diagnostics.Process.Start(OperatingSystem.IsWindows()
+            ? new System.Diagnostics.ProcessStartInfo("ping", "-n 60 127.0.0.1") {CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true}
+            : new System.Diagnostics.ProcessStartInfo("sleep", "60"));
+
+        try
+        {
+            var time = System.Diagnostics.Stopwatch.StartNew();
+            EseWorkspace.WaitWhileActive(p, _dir, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(40)).Should().BeFalse("it does nothing");
+            time.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(20));
+            EseWorkspace.WaitWhileActive(p, _dir, TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(2)).Should().BeFalse("the limit is reached");
+        }
+        finally
+        {
+            p.Kill();
+        }
+
+        p.WaitForExit();
+        EseWorkspace.WaitWhileActive(p, _dir, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2)).Should().BeTrue("it has exited");
+    }
+
+    [Test]
     public void ADirtyDatabaseWithoutItsLogsIsRepairedFromACopy()
     {
         SrumBuilder.Standard(Db, dirty: true);

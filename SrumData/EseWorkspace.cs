@@ -22,6 +22,10 @@ namespace SrumData
 
         private static readonly string[] LogExtensions = {".log", ".chk", ".jrs"};
 
+        //Issues #270: esentutl sometimes hangs, which held a run up for the whole limit (it was 30 minutes)
+        private static readonly TimeSpan RepairStall = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan RepairLimit = TimeSpan.FromMinutes(5);
+
         private readonly Action<string> _warning;
         private readonly HashSet<string> _repaired = new(StringComparer.OrdinalIgnoreCase);
         private Instance _instance;
@@ -206,12 +210,15 @@ namespace SrumData
                 WorkingDirectory = WorkDirectory
             };
 
+            Log.Information("'{Database}' can't be opened as it is ({Why}). Repairing a copy with esentutl /p, for at most {Minutes} minutes...",
+                Path.GetFileName(copy), why, RepairLimit.TotalMinutes);
+
             using var p = Process.Start(psi);
             p.StandardInput.Close();
             var output = p.StandardOutput.ReadToEndAsync();
             p.StandardError.ReadToEndAsync();
 
-            if (!p.WaitForExit((int) TimeSpan.FromMinutes(30).TotalMilliseconds))
+            if (!WaitWhileActive(p, WorkDirectory, RepairStall, RepairLimit))
             {
                 try
                 {
@@ -222,7 +229,8 @@ namespace SrumData
                     //gone already
                 }
 
-                throw new TimeoutException($"esentutl /p on a copy of '{Path.GetFileName(copy)}' did not finish in 30 minutes");
+                throw new TimeoutException(
+                    $"'{Path.GetFileName(copy)}' can't be opened ({why}), and esentutl /p on a copy was stopped: it did nothing for {RepairStall.TotalMinutes} minute or did not finish in {RepairLimit.TotalMinutes} minutes. Try on a computer with the Windows version the database is from, or a newer one");
             }
 
             Log.Verbose("esentutl /p: {Output}", output.Result);
@@ -236,6 +244,48 @@ namespace SrumData
 
             _warning(
                 $"'{Path.GetFileName(copy)}' was not shut down cleanly and its transaction logs could not bring it up to date, so a copy was repaired with esentutl /p (what only the missing logs had is lost)");
+        }
+
+        /// <summary>
+        ///     Waits for a process to exit: false when it is still running after <paramref name="limit" />, or when it used
+        ///     (almost) no CPU and the files in <paramref name="directory" /> did not change for <paramref name="stall" />
+        /// </summary>
+        internal static bool WaitWhileActive(Process process, string directory, TimeSpan stall, TimeSpan limit)
+        {
+            var total = Stopwatch.StartNew();
+            var idle = Stopwatch.StartNew();
+            var cpu = TimeSpan.Zero;
+            var files = "";
+
+            while (!process.WaitForExit(500))
+            {
+                try
+                {
+                    process.Refresh();
+                    var cpuNow = process.TotalProcessorTime;
+                    var filesNow = string.Join("|", new DirectoryInfo(directory).GetFiles()
+                        .Select(f => $"{f.Name}:{f.Length}:{f.LastWriteTimeUtc.Ticks}"));
+
+                    //a waiting process still gets a few ms of CPU
+                    if (cpuNow - cpu > TimeSpan.FromMilliseconds(100) || filesNow != files)
+                    {
+                        cpu = cpuNow;
+                        files = filesNow;
+                        idle.Restart();
+                    }
+                }
+                catch (Exception e) when (e is InvalidOperationException || e is System.ComponentModel.Win32Exception || e is IOException)
+                {
+                    //it just exited, or one of its temporary files is gone
+                }
+
+                if (idle.Elapsed > stall || total.Elapsed > limit)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public void Dispose()
